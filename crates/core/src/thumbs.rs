@@ -287,6 +287,13 @@ fn cover_side(size: (u32, u32), area: (u32, u32)) -> u32 {
     (f64::from(size.0.max(size.1)) * scale).ceil().max(1.) as u32
 }
 
+/// EXIF orientation `value` (1 to 8) as `image`'s orientation; `None` when missing or outside it.
+fn exif_orientation(value: Option<u16>) -> Option<Orientation> {
+    value
+        .and_then(|v| u8::try_from(v).ok())
+        .and_then(Orientation::from_exif)
+}
+
 /// [`decode_photo_with`], its longest side at most what `side` makes of the upright picture's width
 /// and height.
 fn decode_sized(
@@ -310,11 +317,7 @@ fn decode_sized(
         .orientation()
         .ok()
         .filter(|o| *o != Orientation::NoTransforms)
-        .or_else(|| {
-            fallback
-                .and_then(|v| u8::try_from(v).ok())
-                .and_then(Orientation::from_exif)
-        });
+        .or_else(|| exif_orientation(fallback));
     let info = decoder
         .exif_metadata()
         .ok()
@@ -441,11 +444,7 @@ pub fn exif_preview(head: &[u8], max_side: u32) -> Option<Thumbnail> {
     let cropped = unbarred(&whole, content)?;
     let image = image::RgbaImage::from_raw(cropped.width, cropped.height, cropped.rgba)?;
     let mut small = fit(DynamicImage::ImageRgba8(image), max_side);
-    if let Some(orientation) = found
-        .orientation
-        .and_then(|v| u8::try_from(v).ok())
-        .and_then(Orientation::from_exif)
-    {
+    if let Some(orientation) = exif_orientation(found.orientation) {
         small.apply_orientation(orientation);
     }
     let rgba = small.to_rgba8();
@@ -675,21 +674,77 @@ pub fn design_thumbnail(
 }
 
 /// A camera raw file's own preview (#333) as a photo for the preview pane and Quick Look: the
-/// JPEG it carries ([`crate::raw`]), fitted within `max_side` and turned as the raw file says,
-/// with the raw file's size and capture info where it gives them. Reads only the file's start
-/// and the preview itself. `None` when it carries none this can show. Background thread.
+/// JPEG, or the uncompressed DNG thumbnail, it carries ([`crate::raw`]), fitted within `max_side`
+/// and turned as the raw file says, with the raw file's size and capture info where it gives
+/// them. Reads only the file's start and the preview itself. `None` when it carries none this can
+/// show. Background thread.
 pub fn raw_photo(fs: &dyn crate::Fs, path: &std::path::Path, max_side: u32) -> Option<Photo> {
     let mut file = fs.open(path).ok()?;
-    let preview = crate::raw::embedded_preview(&mut *file)?;
-    let mut photo = decode_photo_with(&preview.jpeg, max_side, preview.orientation).ok()?;
-    let sideways = matches!(preview.orientation, Some(5..=8));
-    if let Some((w, h)) = preview.size {
+    let crate::raw::RawPreview {
+        image,
+        orientation,
+        size,
+        info,
+    } = crate::raw::embedded_preview(&mut *file)?;
+    let mut photo = match image {
+        crate::raw::PreviewImage::Jpeg(jpeg) => {
+            decode_photo_with(&jpeg, max_side, orientation).ok()?
+        }
+        crate::raw::PreviewImage::Rgb { width, height, rgb } => {
+            raw_rgb_photo(width, height, rgb, max_side, orientation)?
+        }
+    };
+    let sideways = matches!(orientation, Some(5..=8));
+    if let Some((w, h)) = size {
         (photo.width, photo.height) = if sideways { (h, w) } else { (w, h) };
     }
-    if preview.info.is_some() {
-        photo.info = preview.info;
+    if info.is_some() {
+        photo.info = info;
     }
     Some(photo)
+}
+
+/// [`raw_photo`]'s picture from a DNG's uncompressed RGB thumbnail: fitted within `max_side` and
+/// turned by the raw file's orientation, like a JPEG preview.
+fn raw_rgb_photo(
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+    max_side: u32,
+    orientation: Option<u16>,
+) -> Option<Photo> {
+    let rgb_bytes = u64::try_from(rgb.len()).unwrap_or(u64::MAX);
+    let image = image::RgbImage::from_raw(width, height, rgb)?;
+    // About what the RGBA copy after fitting takes; the strip is three bytes a pixel.
+    let bytes = rgb_bytes / 3 * 4;
+    let turn = exif_orientation(orientation);
+    let big = bytes > BIG_DECODE;
+    let mut small = {
+        // A big thumbnail at full size takes a turn like any big decode, while it is shrunk.
+        let _turn = big.then(|| BIG_DECODES.lock());
+        #[cfg(test)]
+        let _probe = big.then(probe::enter);
+        fit(DynamicImage::ImageRgb8(image), max_side)
+    };
+    if let Some(orientation) = turn {
+        small.apply_orientation(orientation);
+    }
+    let rgba = small.to_rgba8();
+    let (width, height) = if turn.is_some_and(turns_sideways) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Some(Photo {
+        image: Thumbnail {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        },
+        width,
+        height,
+        info: None,
+    })
 }
 
 /// A camera raw file's thumbnail: [`raw_photo`]'s picture. Background thread.
@@ -1187,6 +1242,36 @@ mod tests {
         assert!(
             raw_thumbnail(fs.as_ref(), std::path::Path::new(r"C:\shots\none.nef"), 96).is_none()
         );
+    }
+
+    /// A DNG whose directories hold only its uncompressed RGB thumbnail shows that, turned
+    /// upright, with the raw picture's size.
+    #[test]
+    fn a_dng_shows_its_uncompressed_rgb_thumbnail() {
+        let fs = crate::fake::FakeFs::new();
+        let (width, height) = (24u32, 16u32);
+        let mut rgb = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                rgb.extend_from_slice(&[
+                    u8::try_from(x * 10).unwrap(),
+                    u8::try_from(y * 15).unwrap(),
+                    20,
+                ]);
+            }
+        }
+        let raw = crate::raw::fixtures::dng_rgb(0, 6, width, height, &rgb);
+        fs.set_content(r"C:\shots\thumb.dng", raw);
+        let photo =
+            raw_photo(fs.as_ref(), std::path::Path::new(r"C:\shots\thumb.dng"), 96).unwrap();
+        // Orientation 6 turns the 24×16 thumbnail a quarter turn; the raw picture is 6000×4000.
+        assert_eq!((photo.image.width, photo.image.height), (16, 24));
+        assert_eq!((photo.width, photo.height), (4000, 6000));
+        // The upright top-left pixel was the stored strip's bottom-left one.
+        assert_eq!(&photo.image.rgba[..4], &[0, 225, 20, 255]);
+        let thumb =
+            raw_thumbnail(fs.as_ref(), std::path::Path::new(r"C:\shots\thumb.dng"), 12).unwrap();
+        assert_eq!((thumb.width, thumb.height), (8, 12), "shrunk upright");
     }
 
     /// A design file's embedded JPEG decodes like any thumbnail; Photoshop 4's has red and blue

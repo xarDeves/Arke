@@ -10,9 +10,10 @@
 //! where a photo was taken. Corrupt fields are skipped, never a panic.
 //!
 //! The same reader finds what the photo wall needs (#289: [`summary`], the shape and the day a
-//! picture was taken) and where a camera's raw file keeps its JPEG previews (#333,
-//! [`jpeg_candidates`]). Camera raw files are TIFF files with their own signatures (Olympus `IIRO`,
-//! Panasonic `IIU`), which are read the same way.
+//! picture was taken) and where a camera's raw file keeps its previews (#333,
+//! [`preview_candidates`]): JPEGs in its directories, DNG's maker data or an Olympus maker note,
+//! and DNG's own uncompressed RGB thumbnail. Camera raw files are TIFF files with their own
+//! signatures (Olympus `IIRO`, Panasonic `IIU`), which are read the same way.
 
 use std::borrow::Cow;
 use std::io::{Read, Seek};
@@ -72,6 +73,18 @@ const CAMERA_SETTINGS: u16 = 0x2020;
 /// Where, and how long, the preview JPEG is, in those camera settings.
 const PREVIEW_IMAGE_START: u16 = 0x0101;
 const PREVIEW_IMAGE_LENGTH: u16 = 0x0102;
+/// DNG and TIFF reduced-resolution images (a DNG thumbnail has bit 0 set).
+const NEW_SUBFILE_TYPE: u16 = 0x00FE;
+const BITS_PER_SAMPLE: u16 = 0x0102;
+const PHOTOMETRIC: u16 = 0x0106;
+const SAMPLES_PER_PIXEL: u16 = 0x0115;
+const PLANAR_CONFIG: u16 = 0x011C;
+/// A DNG's private block, in which Adobe's converter keeps the original maker note.
+const DNG_PRIVATE_DATA: u16 = 0xC634;
+/// Nikon's maker note entry pointing to its PreviewIFD (which names a JPEG preview).
+const NIKON_PREVIEW_IFD: u16 = 0x0011;
+/// How much of a DNG's private data is read looking for a maker note's preview.
+const MAX_DNG_PRIVATE: u64 = 4 * 1024 * 1024;
 /// How many directories a file's chain and sub-directories are followed through at most.
 const MAX_IFDS: usize = 16;
 
@@ -373,20 +386,43 @@ pub fn summary(raw: &[u8]) -> Option<Summary> {
     })
 }
 
-/// Where a TIFF-structured file (a camera's raw file) keeps JPEG pictures, as (offset, length)
-/// in the file (#333, #2321): the JPEG fields and single JPEG strips of IFD0, the directories
-/// chained after it and their SubIFDs, Panasonic's full-size preview, and the preview an Olympus
-/// or OM System maker note names. `head` is the file's start, `len` the file's length. A
-/// directory is read where it lies: from `head` when it is inside it (no read), else with one
-/// bounded read, so a file whose directories or maker note lie far into it (a DNG that carries
-/// the camera's maker data) is seen whole. Which candidate is a viewable preview (not the raw data
-/// in a lossless JPEG) is for the caller to check.
-pub fn jpeg_candidates<R: Read + Seek + ?Sized>(
+/// Where an uncompressed 8-bit RGB preview lies in a file, and its shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbCandidate {
+    /// Offset of its single strip in the file.
+    pub offset: u64,
+    /// Length of the strip in bytes (width × height × 3).
+    pub length: u64,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+/// The previews a TIFF-structured file's directories name ([`preview_candidates`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewCandidates {
+    /// JPEG previews as (offset, length).
+    pub jpeg: Vec<(u64, u64)>,
+    /// Uncompressed 8-bit RGB previews, as DNG thumbnails are stored.
+    pub rgb: Vec<RgbCandidate>,
+}
+
+/// Where a TIFF-structured file (a camera's raw file) keeps previews (#333, #2321): JPEGs as
+/// (offset, length) from the JPEG fields and single JPEG strips of IFD0, the directories chained
+/// after it and their SubIFDs, Panasonic's full-size preview, the preview an Olympus or OM System
+/// maker note names, and the PreviewIFD of a Nikon maker note Adobe's converter moved into a
+/// DNG's `DNGPrivateData`; and the reduced-resolution uncompressed RGB strip a DNG keeps as its
+/// thumbnail. `head` is the file's start, `len` the file's length. A directory is read where it
+/// lies: from `head` when it is inside it (no read), else with one bounded read, so a file whose
+/// directories or maker data lie far into it is seen whole. Which JPEG candidate is a viewable
+/// preview (not the raw data in a lossless JPEG) is for the caller to check.
+pub fn preview_candidates<R: Read + Seek + ?Sized>(
     r: &mut R,
     head: &[u8],
     len: u64,
-) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
+) -> PreviewCandidates {
+    let mut out = PreviewCandidates::default();
     let Some(tiff) = Tiff::open(head).filter(|_| !head.starts_with(b"Exif\0\0")) else {
         return out;
     };
@@ -408,7 +444,11 @@ pub fn jpeg_candidates<R: Read + Seek + ?Sized>(
         let Some(dir) = walk.dir(frame, at) else {
             continue;
         };
-        walk.jpeg_fields(&dir, &mut out);
+        walk.jpeg_fields(&dir, &mut out.jpeg);
+        if let Some(preview) = walk.rgb_preview(&dir) {
+            out.rgb.push(preview);
+        }
+        walk.dng_private_previews(&dir, &mut out.jpeg);
         // The maker note lives in the Exif directory.
         if let Some(exif_at) = walk.pointer(&dir, EXIF_IFD)
             && !seen.contains(&exif_at)
@@ -418,7 +458,7 @@ pub fn jpeg_candidates<R: Read + Seek + ?Sized>(
             if let Some(exif) = walk.dir(frame, exif_at)
                 && let Some(found) = walk.maker_note_preview(&exif)
             {
-                out.push(found);
+                out.jpeg.push(found);
             }
         }
         queue.extend(walk.sub_ifds(&dir));
@@ -637,6 +677,120 @@ impl<'a, R: Read + Seek + ?Sized> Walk<'a, R> {
         }
     }
 
+    /// The uncompressed 8-bit RGB preview `dir` names, when it is a DNG thumbnail: a reduced-
+    /// resolution image (`NewSubfileType` bit 0), a single strip of chunky RGB without alpha.
+    fn rgb_preview(&mut self, dir: &Dir) -> Option<RgbCandidate> {
+        let reduced = self.tag(dir, NEW_SUBFILE_TYPE)? & 1 != 0;
+        let chunky = self.tag(dir, PLANAR_CONFIG).is_none_or(|v| v == 1);
+        if !reduced
+            || !chunky
+            || self.tag(dir, COMPRESSION)? != 1
+            || self.tag(dir, PHOTOMETRIC)? != 2
+            || self.tag(dir, SAMPLES_PER_PIXEL)? != 3
+        {
+            return None;
+        }
+        let bits = dir.get(BITS_PER_SAMPLE).filter(|e| e.kind == 3)?;
+        let eight = match bits.count {
+            1 => self.number(dir.frame.little, bits)? == 8,
+            3 => {
+                let values = self.bytes(bits.value, 6)?;
+                (0..3).all(|i| read16(&values, i * 2, dir.frame.little) == Some(8))
+            }
+            _ => false,
+        };
+        if !eight {
+            return None;
+        }
+        let width = u32::try_from(self.tag(dir, IMAGE_WIDTH)?).ok()?;
+        let height = u32::try_from(self.tag(dir, IMAGE_LENGTH)?).ok()?;
+        let offsets = dir.get(STRIP_OFFSETS).filter(|e| e.count == 1)?;
+        let counts = dir.get(STRIP_BYTE_COUNTS).filter(|e| e.count == 1)?;
+        let offset = dir
+            .frame
+            .base
+            .checked_add(self.number(dir.frame.little, offsets)?)?;
+        let stored = self.number(dir.frame.little, counts)?;
+        let length = u64::from(width)
+            .checked_mul(u64::from(height))?
+            .checked_mul(3)?;
+        (width > 0 && height > 0 && stored >= length).then_some(RgbCandidate {
+            offset,
+            length,
+            width,
+            height,
+        })
+    }
+
+    /// JPEG previews named by a Nikon maker note inside a DNG's `DNGPrivateData`, where Adobe's
+    /// converter keeps the original note: its own TIFF directory chain, and the PreviewIFD its
+    /// `NikonPreviewIfd` entry points to.
+    fn dng_private_previews(&mut self, dir: &Dir, out: &mut Vec<(u64, u64)>) {
+        let Some(e) = dir
+            .get(DNG_PRIVATE_DATA)
+            .filter(|e| matches!(e.kind, 1 | 7) && !e.inline)
+        else {
+            return;
+        };
+        let size = u64::from(e.count);
+        if size > MAX_DNG_PRIVATE {
+            return;
+        }
+        // Another maker's private block (Leica, Pentax, Ricoh...) may be big and isn't Adobe's.
+        let Some(prefix) = self.bytes_upto(e.value, size.min(6)) else {
+            return;
+        };
+        if prefix.as_ref() != b"Adobe\0" {
+            return;
+        }
+        let Some((tiff_at, private_end, little, first)) = self
+            .bytes(e.value, size)
+            .and_then(|blob| nikon_tiff_in_private(&blob, e.value))
+        else {
+            return;
+        };
+        // The note's own pointers must stay inside the record.
+        let within = |at: u64| at >= tiff_at && at < private_end;
+        let Some(ifd0_at) = tiff_at
+            .checked_add(u64::from(first))
+            .filter(|&at| within(at))
+        else {
+            return;
+        };
+        let frame = Frame {
+            base: tiff_at,
+            little,
+        };
+        let mut queue = vec![ifd0_at];
+        let mut seen: Vec<u64> = Vec::new();
+        while let Some(at) = queue.pop() {
+            if !within(at) || seen.contains(&at) || seen.len() >= MAX_IFDS {
+                continue;
+            }
+            seen.push(at);
+            let Some(note) = self.dir(frame, at) else {
+                continue;
+            };
+            let mut found = Vec::new();
+            self.jpeg_fields(&note, &mut found);
+            out.extend(found.into_iter().filter(|&(offset, length)| {
+                offset >= tiff_at
+                    && offset
+                        .checked_add(length)
+                        .is_some_and(|end| end <= private_end)
+            }));
+            if let Some(entry) = note
+                .get(NIKON_PREVIEW_IFD)
+                .filter(|e| e.count == 1 && matches!(e.kind, 4 | 13))
+                && let Some(offset) = self.number(little, entry)
+                && let Some(preview_at) = tiff_at.checked_add(offset).filter(|&at| within(at))
+            {
+                queue.push(preview_at);
+            }
+            queue.extend(note.next.filter(|&next| within(next)));
+        }
+    }
+
     /// The preview an Olympus or OM System maker note (the Exif directory's `MakerNote`) names in
     /// its camera settings: `PreviewImageStart` and `PreviewImageLength`.
     fn maker_note_preview(&mut self, exif: &Dir) -> Option<(u64, u64)> {
@@ -649,6 +803,48 @@ impl<'a, R: Read + Seek + ?Sized> Walk<'a, R> {
         let offset = self.pointer(&settings, PREVIEW_IMAGE_START)?;
         Some((offset, self.tag(&settings, PREVIEW_IMAGE_LENGTH)?))
     }
+}
+
+/// The offset (within `private`) and bytes of the first record named `name` in Adobe's
+/// `DNGPrivateData`: `Adobe\0`, then records of a four-byte name, a big-endian length and data,
+/// each record padded to an even length.
+fn adobe_record<'a>(private: &'a [u8], name: &[u8; 4]) -> Option<(usize, &'a [u8])> {
+    let mut rest = private.strip_prefix(b"Adobe\0")?;
+    let mut at = 6usize;
+    while rest.len() >= 8 {
+        let len = usize::try_from(u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]])).ok()?;
+        let end = 8usize.checked_add(len)?;
+        if rest.get(..4)? == &name[..] {
+            return Some((at.checked_add(8)?, rest.get(8..end)?));
+        }
+        // The pad byte after an odd-length record's data is skipped with it.
+        let next = end.checked_add(len & 1)?;
+        at = at.checked_add(next)?;
+        rest = rest.get(next..)?;
+    }
+    None
+}
+
+/// Where the TIFF directory of the Nikon maker note inside a DNG's Adobe private block starts,
+/// where that block's record ends, its byte order and where IFD0 is; `blob_at` is where `blob`
+/// starts in the file. Adobe's `MakN` record holds the original byte order and offset, then the
+/// note: `Nikon\0`, its four-byte version, then a TIFF header and IFD0's offset.
+fn nikon_tiff_in_private(blob: &[u8], blob_at: u64) -> Option<(u64, u64, bool, u32)> {
+    let (makn_at, makn) = adobe_record(blob, b"MakN")?;
+    let note = makn.get(6..)?;
+    if !note.starts_with(b"Nikon\0") {
+        return None;
+    }
+    let header = note.get(10..18)?;
+    let little = match header.get(..4)? {
+        [b'I', b'I', 42, 0] => true,
+        [b'M', b'M', 0, 42] => false,
+        _ => return None,
+    };
+    let first = read32(header, 4, little)?;
+    let tiff_at = blob_at.checked_add(u64::try_from(makn_at.checked_add(16)?).ok()?)?;
+    let end = blob_at.checked_add(u64::try_from(makn_at.checked_add(makn.len())?).ok()?)?;
+    Some((tiff_at, end, little, first))
 }
 
 /// How much of a maker note's start tells which header it has.
@@ -850,7 +1046,8 @@ mod tests {
         assert!(Tiff::open(b"IIU\0\x08\0\0\0").is_some());
         let nothing = b"nothing";
         let mut file = std::io::Cursor::new(&nothing[..]);
-        assert!(jpeg_candidates(&mut file, nothing, nothing.len() as u64).is_empty());
+        let found = preview_candidates(&mut file, nothing, nothing.len() as u64);
+        assert!(found.jpeg.is_empty() && found.rgb.is_empty());
     }
 
     /// A TIFF block (with the `Exif\0\0` prefix) whose IFD0 holds one orientation field and whose
@@ -917,6 +1114,23 @@ mod tests {
         // No IFD1 at all.
         assert_eq!(preview_jpeg(&sample()), None);
         assert_eq!(preview_jpeg(b"not a tiff"), None);
+    }
+
+    /// Adobe's private data records are padded to even lengths: a scan skips the pad byte and
+    /// finds a record after one of odd length.
+    #[test]
+    fn adobe_records_skip_the_pad_byte() {
+        let mut private = b"Adobe\0Odd \0\0\0\x03abc\0MakN\0\0\0\x04DATA".to_vec();
+        assert_eq!(adobe_record(&private, b"Odd "), Some((14, &b"abc"[..])));
+        assert_eq!(adobe_record(&private, b"MakN"), Some((26, &b"DATA"[..])));
+        assert_eq!(adobe_record(&private, b"None"), None);
+        // A record cut short and its missing pad find nothing past them, and never panic.
+        private.truncate(6 + 8 + 3);
+        assert_eq!(adobe_record(&private, b"Odd "), Some((14, &b"abc"[..])));
+        assert_eq!(adobe_record(&private, b"MakN"), None);
+        private.truncate(6 + 8 + 2);
+        assert_eq!(adobe_record(&private, b"Odd "), None);
+        assert_eq!(adobe_record(b"not adobe", b"MakN"), None);
     }
 
     #[test]

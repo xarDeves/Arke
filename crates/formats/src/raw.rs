@@ -2,22 +2,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms under section 7 of the license: see NOTICE.
 
-//! Camera raw files' own previews (#333): the JPEG a camera keeps inside its raw file, found from
-//! the file's structure alone, without a raw decoder.
+//! Camera raw files' own previews (#333): the JPEG a camera keeps inside its raw file, or the
+//! uncompressed RGB thumbnail a DNG keeps, found from the file's structure alone, without a raw
+//! decoder.
 //!
 //! - TIFF-structured files (Canon CR2, Nikon NEF, Sony ARW, Adobe DNG, Olympus ORF, Panasonic
 //!   RW2, Pentax PEF and the others below): the JPEGs the directories point to
-//!   ([`crate::exif::jpeg_candidates`]); the largest one an ordinary decoder can show is taken
+//!   ([`crate::exif::preview_candidates`]); the largest one an ordinary decoder can show is taken
 //!   (not the raw data some cameras keep in a lossless JPEG). IFD0's orientation says how to turn
 //!   it, its EXIF what the camera was. Olympus and OM System name their full-size preview in the
 //!   maker note instead (#2321), which is read the same way. Directories past [`HEAD`] (a DNG
-//!   carries the camera's maker data after the picture) are read where they lie.
+//!   carries the camera's maker data after the picture) are read where they lie. A DNG whose
+//!   directories hold no JPEG preview gives its reduced-resolution uncompressed RGB thumbnail
+//!   instead, or the preview JPEG of the Nikon maker note Adobe's converter keeps in its
+//!   `DNGPrivateData`.
 //! - Fujifilm RAF: a whole JPEG, with its own EXIF, at an offset the header gives.
 //! - Canon CR3: the JPEG in its `PRVW` box; orientation and EXIF from its `CMT1`/`CMT2` boxes.
 //!
 //! Every read is bounded: the file's first [`HEAD`] bytes for its structure, one directory at a
-//! time for those past it, the start of each candidate for its frame header, and the chosen JPEG
-//! itself only if it is at most [`MAX_PREVIEW`]. Damaged files give `None`, never a panic.
+//! time for those past it, the start of each candidate for its frame header, and the chosen
+//! preview itself (JPEG or RGB strip) only if it is at most [`MAX_PREVIEW`]. Damaged files give
+//! `None`, never a panic.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -32,9 +37,10 @@ pub const RAW_EXTENSIONS: [&str; 20] = [
 
 /// How much of a raw file's start is read for its structure.
 pub const HEAD: u64 = 1024 * 1024;
-/// The largest preview read: a camera's full-size preview is 1 to 8 MB.
+/// The largest preview read: a camera's full-size preview is 1 to 8 MB, and an uncompressed
+/// DNG thumbnail far less.
 pub const MAX_PREVIEW: u64 = 32 * 1024 * 1024;
-/// A JPEG shorter than this is no preview worth showing.
+/// A preview shorter than this is no picture worth showing.
 const MIN_PREVIEW: u64 = 512;
 /// How far after a CR3's `PRVW` name its JPEG starts at most.
 const PRVW_SEARCH: usize = 64;
@@ -44,11 +50,27 @@ pub fn is_raw_extension(ext: &str) -> bool {
     RAW_EXTENSIONS.contains(&ext)
 }
 
+/// A raw file's own preview image, as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewImage {
+    /// JPEG bytes.
+    Jpeg(Vec<u8>),
+    /// Uncompressed 8-bit RGB pixels, rows top to bottom (a DNG's thumbnail).
+    Rgb {
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
+        /// Three bytes a pixel, rows top to bottom.
+        rgb: Vec<u8>,
+    },
+}
+
 /// A raw file's preview, and what the raw file says about it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawPreview {
-    /// The JPEG, as stored.
-    pub jpeg: Vec<u8>,
+    /// The picture itself.
+    pub image: PreviewImage,
     /// How to turn it (EXIF orientation, 1 to 8), when the raw file says and the JPEG may not.
     pub orientation: Option<u16>,
     /// The raw picture's size as stored (before the orientation), when the file gives it.
@@ -74,10 +96,13 @@ fn u32_be(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// The largest viewable JPEG the directories point to.
+/// The largest viewable preview the directories point to: a JPEG, or a DNG's uncompressed RGB
+/// thumbnail or the preview in its private maker data.
 fn tiff<R: Read + Seek + ?Sized>(r: &mut R, head: &[u8], len: u64) -> Option<RawPreview> {
     let summary = exif::summary(head)?;
-    let (offset, length) = exif::jpeg_candidates(r, head, len)
+    let found = exif::preview_candidates(r, head, len);
+    let jpeg = found
+        .jpeg
         .into_iter()
         .filter(|&(offset, length)| {
             (MIN_PREVIEW..=MAX_PREVIEW).contains(&length)
@@ -93,10 +118,32 @@ fn tiff<R: Read + Seek + ?Sized>(r: &mut R, head: &[u8], len: u64) -> Option<Raw
                 )
             })
         })
-        .max_by_key(|&(area, _, length)| (area, length))
-        .map(|(_, offset, length)| (offset, length))?;
+        .max_by_key(|&(area, _, length)| (area, length));
+    let rgb = found
+        .rgb
+        .into_iter()
+        .filter(|c| {
+            (MIN_PREVIEW..=MAX_PREVIEW).contains(&c.length)
+                && c.offset.checked_add(c.length).is_some_and(|end| end <= len)
+        })
+        .max_by_key(|c| (u64::from(c.width) * u64::from(c.height), c.length));
+    let jpeg_area = jpeg.as_ref().map_or(0, |&(area, _, _)| area);
+    let rgb_area = rgb
+        .as_ref()
+        .map_or(0, |c| u64::from(c.width) * u64::from(c.height));
+    let image = if rgb_area > jpeg_area {
+        let chosen = rgb?;
+        PreviewImage::Rgb {
+            width: chosen.width,
+            height: chosen.height,
+            rgb: read_at(r, chosen.offset, chosen.length, len)?,
+        }
+    } else {
+        let (_, offset, length) = jpeg?;
+        PreviewImage::Jpeg(read_at(r, offset, length, len)?)
+    };
     Some(RawPreview {
-        jpeg: read_at(r, offset, length, len)?,
+        image,
         orientation: summary.orientation,
         size: summary.size,
         info: exif::parse(head),
@@ -112,7 +159,7 @@ fn raf<R: Read + Seek + ?Sized>(r: &mut R, head: &[u8], len: u64) -> Option<RawP
     }
     jpeg_info(r, offset, offset + length).filter(super::photo_header::JpegInfo::viewable)?;
     Some(RawPreview {
-        jpeg: read_at(r, offset, length, len)?,
+        image: PreviewImage::Jpeg(read_at(r, offset, length, len)?),
         // The JPEG carries its own EXIF, orientation included.
         orientation: None,
         size: None,
@@ -144,7 +191,7 @@ fn cr3<R: Read + Seek + ?Sized>(r: &mut R, head: &[u8], len: u64) -> Option<RawP
         (camera, shot) => shot.or(camera),
     };
     Some(RawPreview {
-        jpeg: read_at(r, offset, length, len)?,
+        image: PreviewImage::Jpeg(read_at(r, offset, length, len)?),
         orientation: summary.orientation,
         size: summary.size,
         info,
@@ -345,6 +392,118 @@ pub mod fixtures {
         out
     }
 
+    /// A little-endian DNG-like file: IFD0 is a reduced-resolution (`NewSubfileType` 1)
+    /// uncompressed 8-bit RGB thumbnail `rgb` (`width`×`height`), turned by `orientation`, and a
+    /// SubIFD describes the raw picture as 6000×4000 (so the thumbnail isn't taken for its size).
+    /// `gap` zero bytes lie between the SubIFD and the thumbnail's samples.
+    pub fn dng_rgb(gap: usize, orientation: u16, width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+        fn entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32) {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let ifd0_at = 8u32;
+        let entries = 13u32;
+        let sub_at = ifd0_at + 2 + entries * 12 + 4;
+        let sub_entries = 3u32;
+        let gap = u32::try_from(gap).unwrap_or(0);
+        let bits_at = sub_at + 2 + sub_entries * 12 + 4 + gap;
+        let rgb_at = bits_at + 6;
+        let mut out = b"II*\0".to_vec();
+        out.extend_from_slice(&ifd0_at.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(entries).unwrap_or(0).to_le_bytes());
+        entry(&mut out, 0x00FE, 4, 1, 1);
+        entry(&mut out, 0x0100, 4, 1, width);
+        entry(&mut out, 0x0101, 4, 1, height);
+        entry(&mut out, 0x0102, 3, 3, bits_at);
+        entry(&mut out, 0x0103, 3, 1, 1);
+        entry(&mut out, 0x0106, 3, 1, 2);
+        entry(&mut out, 0x0111, 4, 1, rgb_at);
+        entry(&mut out, 0x0112, 3, 1, u32::from(orientation));
+        entry(&mut out, 0x0115, 3, 1, 3);
+        entry(&mut out, 0x0116, 4, 1, height);
+        entry(
+            &mut out,
+            0x0117,
+            4,
+            1,
+            u32::try_from(rgb.len()).unwrap_or(0),
+        );
+        entry(&mut out, 0x011C, 3, 1, 1);
+        entry(&mut out, 0x014A, 4, 1, sub_at);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // SubIFD: the raw picture's shape.
+        out.extend_from_slice(&3u16.to_le_bytes());
+        entry(&mut out, 0x00FE, 4, 1, 0);
+        entry(&mut out, 0x0100, 4, 1, 6000);
+        entry(&mut out, 0x0101, 4, 1, 4000);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(usize::try_from(bits_at).unwrap_or(0), 0);
+        for _ in 0..3 {
+            out.extend_from_slice(&8u16.to_le_bytes());
+        }
+        out.extend_from_slice(rgb);
+        out
+    }
+
+    /// A little-endian DNG-like file whose IFD0 has only the raw picture's shape and a
+    /// `DNGPrivateData` block in Adobe's format: a `MakN` record holding a Nikon maker note whose
+    /// TIFF directory names `preview` through its PreviewIFD (`0x0011`). `gap` zero bytes lie
+    /// before the private block.
+    pub fn dng_private_nikon(preview: &[u8], orientation: u16, gap: usize) -> Vec<u8> {
+        fn entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32) {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let jpeg_at = 56u32;
+        let mut nested = b"II*\0".to_vec();
+        nested.extend_from_slice(&8u32.to_le_bytes());
+        nested.extend_from_slice(&1u16.to_le_bytes());
+        entry(&mut nested, 0x0011, 4, 1, 26);
+        nested.extend_from_slice(&0u32.to_le_bytes());
+        nested.extend_from_slice(&2u16.to_le_bytes());
+        entry(&mut nested, 0x0201, 4, 1, jpeg_at);
+        entry(
+            &mut nested,
+            0x0202,
+            4,
+            1,
+            u32::try_from(preview.len()).unwrap_or(0),
+        );
+        nested.extend_from_slice(&0u32.to_le_bytes());
+        debug_assert_eq!(nested.len(), usize::try_from(jpeg_at).unwrap_or(0));
+        nested.extend_from_slice(preview);
+        let mut makn = b"II".to_vec();
+        makn.extend_from_slice(&0x0000_3488u32.to_be_bytes());
+        makn.extend_from_slice(b"Nikon\0\x02\x11\0\0");
+        makn.extend_from_slice(&nested);
+        let mut blob = b"Adobe\0MakN".to_vec();
+        blob.extend_from_slice(&u32::try_from(makn.len()).unwrap_or(0).to_be_bytes());
+        blob.extend_from_slice(&makn);
+        // header 8 | IFD0 (4 entries) | gap | blob
+        let blob_at = 8 + 2 + 4 * 12 + 4 + gap;
+        let mut out = b"II*\0".to_vec();
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        entry(&mut out, 0x0100, 4, 1, 6000);
+        entry(&mut out, 0x0101, 4, 1, 4000);
+        entry(&mut out, 0x0112, 3, 1, u32::from(orientation));
+        entry(
+            &mut out,
+            0xC634,
+            1,
+            u32::try_from(blob.len()).unwrap_or(0),
+            u32::try_from(blob_at).unwrap_or(0),
+        );
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(blob_at, 0);
+        out.extend_from_slice(&blob);
+        out
+    }
+
     /// A Fujifilm RAF: the header, then `jpeg` at the offset it names.
     pub fn raf(jpeg: &[u8]) -> Vec<u8> {
         let mut out = b"FUJIFILMCCD-RAW 0201FF383501".to_vec();
@@ -378,7 +537,9 @@ pub mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{MakerHeader, cr3, far_subifd, orf_raw, raf, tiff_raw};
+    use super::fixtures::{
+        MakerHeader, cr3, dng_private_nikon, dng_rgb, far_subifd, orf_raw, raf, tiff_raw,
+    };
     use super::*;
     use crate::photo_header::fixtures::{jpeg_head, tiff_block};
     use std::io::Cursor;
@@ -399,12 +560,50 @@ mod tests {
         out
     }
 
+    /// The JPEG a preview holds, panicking for another kind of picture.
+    fn jpeg_of(preview: &RawPreview) -> &[u8] {
+        match &preview.image {
+            PreviewImage::Jpeg(jpeg) => jpeg,
+            PreviewImage::Rgb { .. } => panic!("expected a JPEG preview"),
+        }
+    }
+
+    /// `file` (a `dng_rgb` fixture) with a next IFD appended that names `jpeg` through its JPEG
+    /// fields.
+    fn with_jpeg_ifd(mut file: Vec<u8>, jpeg: &[u8]) -> Vec<u8> {
+        if file.len() % 2 == 1 {
+            file.push(0);
+        }
+        let ifd_at = u32::try_from(file.len()).unwrap();
+        let jpeg_at = ifd_at + 2 + 2 * 12 + 4;
+        // `dng_rgb`'s IFD0 starts at 8 with 13 entries; its next-IFD pointer follows them.
+        let next = 8 + 2 + 13 * 12;
+        file[next..next + 4].copy_from_slice(&ifd_at.to_le_bytes());
+        file.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [
+            (0x0201u16, jpeg_at),
+            (0x0202, u32::try_from(jpeg.len()).unwrap()),
+        ] {
+            file.extend_from_slice(&tag.to_le_bytes());
+            file.extend_from_slice(&4u16.to_le_bytes());
+            file.extend_from_slice(&1u32.to_le_bytes());
+            file.extend_from_slice(&value.to_le_bytes());
+        }
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(jpeg);
+        file
+    }
+
     #[test]
     fn a_tiff_raw_gives_its_largest_viewable_preview_and_orientation() {
         let preview = jpeg(1620, 1080);
         let file = tiff_raw(8, &jpeg(160, 120), &preview, &lossless(6000, 4000));
         let got = embedded_preview(&mut Cursor::new(file)).unwrap();
-        assert_eq!(got.jpeg, preview, "the bigger preview, not the sensor data");
+        assert_eq!(
+            jpeg_of(&got),
+            preview.as_slice(),
+            "the bigger preview, not the sensor data"
+        );
         assert_eq!(got.orientation, Some(8));
     }
 
@@ -412,7 +611,7 @@ mod tests {
     fn a_raf_gives_the_jpeg_its_header_names() {
         let preview = jpeg(1920, 1280);
         let got = embedded_preview(&mut Cursor::new(raf(&preview))).unwrap();
-        assert_eq!(got.jpeg, preview);
+        assert_eq!(jpeg_of(&got), preview.as_slice());
         assert_eq!(got.orientation, None);
     }
 
@@ -421,9 +620,140 @@ mod tests {
         let preview = jpeg(1620, 1080);
         let cmt1 = tiff_block(6000, 4000, 6, "2026:03:04 05:06:07");
         let got = embedded_preview(&mut Cursor::new(cr3(&cmt1, &preview))).unwrap();
-        assert_eq!(got.jpeg, preview);
+        assert_eq!(jpeg_of(&got), preview.as_slice());
         assert_eq!(got.orientation, Some(6));
         assert_eq!(got.size, Some((6000, 4000)));
+    }
+
+    /// A DNG whose directories hold no JPEG gives its uncompressed RGB thumbnail instead.
+    #[test]
+    fn a_dng_gives_its_uncompressed_rgb_thumbnail() {
+        let rgb: Vec<u8> = (0..256 * 171 * 3)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let got = embedded_preview(&mut Cursor::new(dng_rgb(0, 6, 256, 171, &rgb))).unwrap();
+        assert_eq!(
+            got.image,
+            PreviewImage::Rgb {
+                width: 256,
+                height: 171,
+                rgb,
+            }
+        );
+        assert_eq!(got.orientation, Some(6));
+        assert_eq!(got.size, Some((6000, 4000)));
+    }
+
+    /// Adobe's DNG converter keeps a Nikon camera's preview in `DNGPrivateData`; the DNG's own
+    /// directories hold only its uncompressed thumbnail (or none), and the private JPEG is read.
+    #[test]
+    fn a_dng_reads_the_nikon_preview_in_its_private_data() {
+        let preview = jpeg(640, 424);
+        let got = embedded_preview(&mut Cursor::new(dng_private_nikon(&preview, 8, 0))).unwrap();
+        assert_eq!(jpeg_of(&got), preview.as_slice());
+        assert_eq!(got.orientation, Some(8));
+        assert_eq!(got.size, Some((6000, 4000)));
+    }
+
+    /// A DNG's RGB thumbnail samples or its private maker block past the first megabyte are read
+    /// where they lie.
+    #[test]
+    fn dng_previews_past_the_head_are_read() {
+        let gap = head_len() + 4096;
+        let rgb: Vec<u8> = (0..256 * 171 * 3)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let file = dng_rgb(gap, 6, 256, 171, &rgb);
+        assert!(file.len() > head_len());
+        let got = embedded_preview(&mut Cursor::new(file)).unwrap();
+        assert_eq!(
+            got.image,
+            PreviewImage::Rgb {
+                width: 256,
+                height: 171,
+                rgb,
+            }
+        );
+        assert_eq!(got.orientation, Some(6));
+        assert_eq!(got.size, Some((6000, 4000)));
+        let preview = jpeg(640, 424);
+        let file = dng_private_nikon(&preview, 8, gap);
+        assert!(file.len() > head_len());
+        let got = embedded_preview(&mut Cursor::new(file)).unwrap();
+        assert_eq!(jpeg_of(&got), preview.as_slice());
+        assert_eq!(got.orientation, Some(8));
+        assert_eq!(got.size, Some((6000, 4000)));
+    }
+
+    /// When a DNG has both an uncompressed RGB thumbnail and a JPEG preview, the larger picture is
+    /// taken.
+    #[test]
+    fn a_dng_takes_the_larger_of_its_jpeg_and_rgb_previews() {
+        let rgb = vec![5u8; 24 * 16 * 3];
+        let base = dng_rgb(0, 1, 24, 16, &rgb);
+        let bigger = jpeg(64, 48);
+        let got = embedded_preview(&mut Cursor::new(with_jpeg_ifd(base.clone(), &bigger))).unwrap();
+        assert_eq!(jpeg_of(&got), bigger.as_slice());
+        let smaller = jpeg(20, 10);
+        let got = embedded_preview(&mut Cursor::new(with_jpeg_ifd(base, &smaller))).unwrap();
+        assert_eq!(
+            got.image,
+            PreviewImage::Rgb {
+                width: 24,
+                height: 16,
+                rgb,
+            }
+        );
+    }
+
+    /// Only a reduced-resolution 8-bit RGB directory is a DNG thumbnail: the full raw picture and
+    /// a deeper sample size are not taken.
+    #[test]
+    fn only_8_bit_reduced_rgb_strips_are_dng_thumbnails() {
+        let pixels = vec![9; 256 * 171 * 3];
+        let file = dng_rgb(0, 1, 256, 171, &pixels);
+        // IFD0's first entry is NewSubfileType, its value at offset 18.
+        let mut full = file.clone();
+        full[18..22].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(embedded_preview(&mut Cursor::new(full)), None);
+        // BitsPerSample follows IFD0 and the SubIFD, three SHORTs: 8 + 162 + 42 = 212.
+        let bits_at = 8 + 2 + 13 * 12 + 4 + 2 + 3 * 12 + 4;
+        let mut deep = file;
+        for i in 0..3 {
+            let at = bits_at + i * 2;
+            deep[at..at + 2].copy_from_slice(&16u16.to_le_bytes());
+        }
+        assert_eq!(embedded_preview(&mut Cursor::new(deep)), None);
+    }
+
+    /// A cut DNG private block, or one pointing past the file, gives nothing and never panics.
+    #[test]
+    fn damaged_dng_private_data_gives_nothing() {
+        let preview = jpeg(640, 424);
+        let base = dng_private_nikon(&preview, 1, 0);
+        // The private data's block starts at 62, its TIFF 30 bytes in, its IFD0 at offset 8 and
+        // its PreviewIFD at offset 26: the PreviewIFD pointer and the preview's offset and length
+        // sit at IFD0's and the PreviewIFD's entry value fields.
+        let private_at = 62usize;
+        let ifd0 = private_at + 30 + 8;
+        let preview_ifd = private_at + 30 + 26;
+        for (at, value) in [
+            (ifd0 + 2 + 8, u32::MAX),
+            (preview_ifd + 2 + 8, u32::MAX),
+            (preview_ifd + 2 + 12 + 8, u32::MAX),
+            (preview_ifd + 2 + 12 + 8, 0),
+        ] {
+            let mut file = base.clone();
+            file[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                embedded_preview(&mut Cursor::new(file)),
+                None,
+                "{at} -> {value}"
+            );
+        }
+        let mut cut = base;
+        cut.truncate(cut.len() - 10);
+        assert_eq!(embedded_preview(&mut Cursor::new(cut)), None);
     }
 
     fn head_len() -> usize {
@@ -443,7 +773,11 @@ mod tests {
                 ] {
                     let file = orf_raw(header, file_little, maker_little, 0, &preview);
                     let got = embedded_preview(&mut Cursor::new(file)).unwrap();
-                    assert_eq!(got.jpeg, preview, "file little {file_little}");
+                    assert_eq!(
+                        jpeg_of(&got),
+                        preview.as_slice(),
+                        "file little {file_little}"
+                    );
                 }
             }
         }
@@ -456,11 +790,11 @@ mod tests {
         let far = far_subifd(head_len() + 4096, &preview);
         assert!(far.len() > head_len());
         let got = embedded_preview(&mut Cursor::new(far)).unwrap();
-        assert_eq!(got.jpeg, preview);
+        assert_eq!(jpeg_of(&got), preview.as_slice());
         for header in [MakerHeader::Olympus, MakerHeader::OmSystem] {
             let file = orf_raw(header, true, true, head_len() + 4096, &preview);
             let got = embedded_preview(&mut Cursor::new(file)).unwrap();
-            assert_eq!(got.jpeg, preview);
+            assert_eq!(jpeg_of(&got), preview.as_slice());
         }
     }
 
@@ -523,6 +857,11 @@ mod tests {
         let mut cut = tiff_raw(1, &[], &jpeg(100, 100), &[]);
         cut.truncate(cut.len() - 10);
         assert_eq!(embedded_preview(&mut Cursor::new(cut)), None);
+        // A DNG thumbnail cut short.
+        let pixels = vec![7; 256 * 171 * 3];
+        let mut cut_rgb = dng_rgb(0, 1, 256, 171, &pixels);
+        cut_rgb.truncate(cut_rgb.len() - 10);
+        assert_eq!(embedded_preview(&mut Cursor::new(cut_rgb)), None);
         assert!(is_raw_extension("cr3") && is_raw_extension("nef"));
         assert!(!is_raw_extension("jpg") && !is_raw_extension("NEF"));
     }
